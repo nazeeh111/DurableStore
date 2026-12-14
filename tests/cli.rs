@@ -313,6 +313,7 @@ fn help_and_version_identify_current_source() {
     let text = String::from_utf8(help.stdout).unwrap();
     assert!(text.contains("\"usage\":"));
     assert!(text.contains("Read-only log scan"));
+    assert!(text.contains("peek <key-hex>"));
     assert!(text.contains("ordinary opens can repair an incomplete tail"));
     let version = Command::new(binary).arg("--version").output().unwrap();
     assert!(version.status.success());
@@ -603,4 +604,56 @@ fn guarded_batch_rejects_ambiguous_stdin_before_opening_store() {
         );
     }
     assert!(!d.0.join("LOCK").exists());
+}
+
+#[test]
+fn peek_reports_the_last_complete_change_without_repairing_or_creating_files() {
+    let d = Dir::new();
+    assert_eq!(run(&d, &["peek", "00"]).status.code(), Some(2));
+    assert!(!d.0.join("LOCK").exists());
+    let mut store = durablestore::Store::open(&d.0).unwrap();
+    assert_eq!(run(&d, &["peek", "00"]).status.code(), Some(2));
+    store.put(b"", b"").unwrap();
+    store.delete(&[0]).unwrap();
+    drop(store);
+    let path = d.0.join("data.wal");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.extend(b"DSR");
+    fs::write(&path, &bytes).unwrap();
+    let key = d.0.join("key");
+    fs::write(&key, "00\r\n").unwrap();
+    let from_file = format!("@{}", key.display());
+    for (arg, status, json) in [
+        (
+            "",
+            0,
+            r#"{"found":true,"value_hex":"","last_record":1,"records":2,"tail_bytes":3}"#,
+        ),
+        (
+            from_file.as_str(),
+            3,
+            r#"{"found":false,"last_record":2,"records":2,"tail_bytes":3}"#,
+        ),
+        (
+            "ff",
+            3,
+            r#"{"found":false,"last_record":null,"records":2,"tail_bytes":3}"#,
+        ),
+    ] {
+        let out = run(&d, &["peek", arg]);
+        assert_eq!(out.status.code(), Some(status));
+        assert_eq!(out.stdout, format!("{json}\n").as_bytes());
+        assert!(out.stderr.is_empty());
+    }
+    assert_eq!(run(&d, &["peek", "zz"]).status.code(), Some(2));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    // A later complete record is invalid. Do not reveal a stale result.
+    bytes.truncate(bytes.len() - 3);
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    let out = run(&d, &["peek", ""]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8(out.stderr).unwrap().contains("checksum"));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
 }

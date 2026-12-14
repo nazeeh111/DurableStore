@@ -23,6 +23,30 @@ pub enum Operation<'a> {
     Put(&'a [u8], &'a [u8]),
     Delete(&'a [u8]),
 }
+
+impl<'a> Operation<'a> {
+    fn parts(self) -> (&'a [u8], Option<&'a [u8]>) {
+        match self {
+            Self::Put(key, value) => (key, Some(value)),
+            Self::Delete(key) => (key, None),
+        }
+    }
+}
+
+// Replay and acknowledged writes must apply the same ordered mutations.
+fn apply(entries: &mut BTreeMap<Vec<u8>, Vec<u8>>, operations: &[Operation<'_>]) {
+    for &operation in operations {
+        match operation {
+            Operation::Put(key, value) => {
+                entries.insert(key.to_vec(), value.to_vec());
+            }
+            Operation::Delete(key) => {
+                entries.remove(key);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
@@ -209,11 +233,11 @@ impl Store {
         }
     }
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.mutate(key, Some(value))
+        self.mutate(Operation::Put(key, value))
     }
     /// Appends a durable tombstone even when the key is absent.
     pub fn delete(&mut self, key: &[u8]) -> Result<()> {
-        self.mutate(key, None)
+        self.mutate(Operation::Delete(key))
     }
     /// Append and synchronize all operations as one log record before updating memory.
     /// Repeated keys take their last operation in slice order. An empty batch is a no-op.
@@ -224,51 +248,23 @@ impl Store {
         if operations.is_empty() {
             return Ok(());
         }
-        let seq = self
-            .records
-            .checked_add(1)
-            .ok_or(Error::InvalidInput("sequence exhausted; compact first"))?;
-        let record = format::encode_batch(seq, operations)?;
-        self.append_record(&record)?;
-        for operation in operations {
-            match operation {
-                Operation::Put(key, value) => {
-                    self.entries.insert(key.to_vec(), value.to_vec());
-                }
-                Operation::Delete(key) => {
-                    self.entries.remove(*key);
-                }
-            }
-        }
-        self.records = seq;
-        self.bytes += record.len() as u64;
-        self.poisoned = false;
-        Ok(())
+        let record = format::encode_batch(self.next_sequence()?, operations)?;
+        self.append_record(&record, operations)
     }
-    fn mutate(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+    fn mutate(&mut self, operation: Operation<'_>) -> Result<()> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
-        let seq = self
-            .records
-            .checked_add(1)
-            .ok_or(Error::InvalidInput("sequence exhausted; compact first"))?;
-        let record = format::encode(seq, key, value)?;
-        self.append_record(&record)?;
-        match value {
-            Some(v) => {
-                self.entries.insert(key.to_vec(), v.to_vec());
-            }
-            None => {
-                self.entries.remove(key);
-            }
-        }
-        self.records = seq;
-        self.bytes += record.len() as u64;
-        self.poisoned = false;
-        Ok(())
+        let (key, value) = operation.parts();
+        let record = format::encode(self.next_sequence()?, key, value)?;
+        self.append_record(&record, &[operation])
     }
-    fn append_record(&mut self, record: &[u8]) -> Result<()> {
+    fn next_sequence(&self) -> Result<u64> {
+        self.records
+            .checked_add(1)
+            .ok_or(Error::InvalidInput("sequence exhausted; compact first"))
+    }
+    fn append_record(&mut self, record: &[u8], operations: &[Operation<'_>]) -> Result<()> {
         // From the first I/O until acknowledgement, any failure requires reopen.
         self.poisoned = true;
         self.log.write_all(&record[..format::RECORD_HEADER])?;
@@ -277,6 +273,10 @@ impl Store {
         fault("append_payload")?;
         self.log.sync_all()?;
         fault("append_sync")?;
+        apply(&mut self.entries, operations);
+        self.records += 1;
+        self.bytes += record.len() as u64;
+        self.poisoned = false;
         Ok(())
     }
     /// Rewrite current live keys atomically, keeping the separate lock inode stable.
@@ -328,6 +328,51 @@ pub fn inspect(dir: impl AsRef<Path>) -> Result<Stats> {
     })
 }
 
+/// One key in the validated prefix of the current log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyInspection {
+    /// An empty value is present. A deletion or missing key returns `None`.
+    pub value: Option<Vec<u8>>,
+    /// Last put or deletion for this key, if any. Compaction resets the numbering.
+    pub last_record: Option<u64>,
+    /// Number of complete, validated records in this log.
+    pub records: u64,
+    /// Bytes of an incomplete final record left untouched on disk.
+    pub tail_bytes: u64,
+}
+
+/// Check one key without opening the store for writes or repairing an incomplete tail.
+///
+/// Takes the exclusive store lock and validates the whole log, including records
+/// after the last match. A corrupt record fails the lookup. Working memory scales
+/// with a single record plus the last matching value, independent of live key count.
+pub fn peek(dir: impl AsRef<Path>, key: &[u8]) -> Result<KeyInspection> {
+    format::validate(key, &[])?;
+    let dir = dir.as_ref();
+    let _guard = lock(dir, false)?;
+    let mut file = File::open(dir.join("data.wal"))?;
+    let mut summary = format::ScanSummary::default();
+    let mut value = None;
+    let mut last_record = None;
+    format::scan_records(&mut file, &mut summary, |seq, operations| {
+        // The final mutation within a batch wins. Never materialize earlier values.
+        for operation in operations.iter().rev() {
+            let (k, v) = operation.parts();
+            if k == key {
+                value = v.map(<[u8]>::to_vec);
+                last_record = Some(seq);
+                break;
+            }
+        }
+    })?;
+    Ok(KeyInspection {
+        value,
+        last_record,
+        records: summary.records,
+        tail_bytes: summary.tail_bytes,
+    })
+}
+
 /// Structural status of the log under the cooperative exclusive store lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HealthStatus {
@@ -357,7 +402,7 @@ pub fn log_health(dir: impl AsRef<Path>) -> Result<LogHealth> {
     let _guard = lock(dir, false)?;
     let mut file = File::open(dir.join("data.wal"))?;
     let mut summary = format::ScanSummary::default();
-    let scan = format::scan_records(&mut file, &mut summary, |_| {});
+    let scan = format::scan_records(&mut file, &mut summary, |_, _| {});
     let (status, error_offset, reason) = match scan {
         Ok(()) if summary.tail_bytes > 0 => (
             HealthStatus::Truncated,

@@ -1,5 +1,40 @@
 # Verification record
 
+## Journal replay
+
+Measured on December 14, 2026 on one macOS arm64 host. Both release builds used
+Rust 1.100.0 with a local LLVM 23.1.6 build for the native target. The baseline
+is [5bf10da](https://github.com/nazeeh111/DurableStore/tree/5bf10da11077d22e32bcdfc5b445a94df70e7210).
+The new reader buffers small reads and uses the same IEEE CRC-32 with a table
+generated at compile time. The on-disk format is unchanged.
+
+The [probe](../scripts/replay_probe.py) records elapsed milliseconds and peak
+resident memory of each fresh CLI process using `wait4`. It warms each case
+once, alternates case order and reports five-run medians. Each synthetic log
+has distinct eight-byte keys. The first value is two bytes, and each remaining
+value is 32 bytes in the first log or 16 KiB in the second. Each lookup asks for
+the first key and checks the returned bytes. The script also checks the digest
+of the log after the reads.
+
+| Records | Command | Baseline ms | New ms | New peak MiB |
+| ---: | --- | ---: | ---: | ---: |
+| 100,000 | `health` | 1,245.5 | 39.4 | 1.97 |
+| 100,000 | `get` | 1,454.3 | 213.7 | 17.09 |
+| 100,000 | `peek` | — | 38.7 | 1.97 |
+| 4,096 | `health` | 4,961.2 | 1,316.2 | 1.97 |
+| 4,096 | `get` | 5,588.0 | 1,510.0 | 66.73 |
+| 4,096 | `peek` | — | 1,321.3 | 1.97 |
+
+`peek` leaves an incomplete tail alone and reports the last matching record.
+Both `peek` and `get` check the full log. The memory difference here
+reflects holding one small answer instead of constructing the entire live index.
+Peak memory can increase for large records and large requested values.
+
+These are [local observations](replay-samples.jsonl) on valid files with warm
+caches. The times include process startup and vary with host load, filesystem
+and compiler. They provide no estimate of cold-start latency on another machine,
+write durability or performance relative to another storage engine.
+
 ## Atomic batches, September 27, 2026
 
 Local macOS arm64, Rust 1.98.1:
