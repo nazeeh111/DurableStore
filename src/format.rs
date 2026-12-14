@@ -1,5 +1,5 @@
 use crate::{Error, Operation, Result};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 
 pub const SEQUENCE_ERROR: &str = "record sequence mismatch";
 pub const FILE_HEADER: usize = 16;
@@ -9,14 +9,28 @@ pub const MAX_VALUE: usize = 16 * 1024 * 1024;
 pub const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_BATCH_OPERATIONS: usize = 1024;
 
-// IEEE CRC-32, reflected polynomial; bitwise implementation keeps dependencies at zero.
+// IEEE CRC-32, reflected polynomial. Precompute one byte of the same
+// recurrence at compile time so replay never needs a bit loop per byte.
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let mut crc = i as u32;
+        let mut bits = 8;
+        while bits > 0 {
+            crc = (crc >> 1) ^ (0xedb88320 & (0u32.wrapping_sub(crc & 1)));
+            bits -= 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &byte in bytes {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb88320 & (0u32.wrapping_sub(crc & 1)));
-        }
+        crc = (crc >> 8) ^ CRC_TABLE[(crc as u8 ^ byte) as usize];
     }
     !crc
 }
@@ -63,10 +77,8 @@ pub fn encode_batch(seq: u64, operations: &[Operation<'_>]) -> Result<Vec<u8>> {
     }
     let mut payload_len = 4usize; // Operation count.
     for operation in operations {
-        let (key, value) = match operation {
-            Operation::Put(key, value) => (*key, *value),
-            Operation::Delete(key) => (*key, &[][..]),
-        };
+        let (key, value) = operation.parts();
+        let value = value.unwrap_or_default();
         validate(key, value)?;
         payload_len = payload_len
             .checked_add(9)
@@ -85,11 +97,9 @@ pub fn encode_batch(seq: u64, operations: &[Operation<'_>]) -> Result<Vec<u8>> {
     record[20..24].copy_from_slice(&(payload_len as u32).to_le_bytes());
     record.extend_from_slice(&(operations.len() as u32).to_le_bytes());
     for operation in operations {
-        let (tag, key, value) = match operation {
-            Operation::Put(key, value) => (0, *key, *value),
-            Operation::Delete(key) => (1, *key, &[][..]),
-        };
-        record.push(tag);
+        let (key, value) = operation.parts();
+        record.push(u8::from(value.is_none()));
+        let value = value.unwrap_or_default();
         record.extend_from_slice(&(key.len() as u32).to_le_bytes());
         record.extend_from_slice(&(value.len() as u32).to_le_bytes());
         record.extend_from_slice(key);
@@ -167,8 +177,10 @@ pub struct ScanSummary {
 pub fn scan_records<R: Read + Seek>(
     reader: &mut R,
     summary: &mut ScanSummary,
-    mut consume: impl FnMut(&[Operation<'_>]),
+    mut consume: impl FnMut(u64, &[Operation<'_>]),
 ) -> Result<()> {
+    // Group small header and payload reads. Writers seek to EOF after scanning.
+    let mut reader = BufReader::new(reader);
     let len = reader.seek(SeekFrom::End(0))?;
     *summary = ScanSummary {
         log_bytes: len,
@@ -230,11 +242,14 @@ pub fn scan_records<R: Read + Seek>(
             return Err(corrupt("payload checksum mismatch"));
         }
         match h[4] {
-            0 => consume(&[Operation::Put(&payload[..key_len], &payload[key_len..])]),
-            1 => consume(&[Operation::Delete(&payload[..key_len])]),
+            0 => consume(
+                seq,
+                &[Operation::Put(&payload[..key_len], &payload[key_len..])],
+            ),
+            1 => consume(seq, &[Operation::Delete(&payload[..key_len])]),
             2 => {
                 let operations = decode_batch(&payload).map_err(corrupt)?;
-                consume(&operations);
+                consume(seq, &operations);
             }
             _ => unreachable!(),
         }
@@ -248,17 +263,8 @@ pub fn scan_records<R: Read + Seek>(
 pub fn scan<R: Read + Seek>(reader: &mut R) -> Result<Scan> {
     let mut entries = std::collections::BTreeMap::new();
     let mut summary = ScanSummary::default();
-    scan_records(reader, &mut summary, |operations| {
-        for operation in operations {
-            match operation {
-                Operation::Put(key, value) => {
-                    entries.insert(key.to_vec(), value.to_vec());
-                }
-                Operation::Delete(key) => {
-                    entries.remove(*key);
-                }
-            }
-        }
+    scan_records(reader, &mut summary, |_, operations| {
+        crate::apply(&mut entries, operations)
     })?;
     Ok(Scan {
         entries,

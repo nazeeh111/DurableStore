@@ -1,13 +1,13 @@
 # DurableStore
 
-**Byte storage, with an explicit recovery contract.**
+**A Rust byte store you can inspect before recovery.**
 
-A small Rust key-value engine for understanding persistent state: synchronized
-writes, atomic batches, checksummed replay, an exclusive writer and atomic log
-compaction. Use the library or the JSON CLI; no server or third-party Rust
-dependencies are required.
+Save a group of changes in one synchronized record. After a crash, use
+`peek` to check one key without repairing the journal or loading every
+value into memory. The embedded library and JSON CLI use only the Rust
+standard library and a local filesystem.
 
-[Run a complete example](#try-it) · [Atomic batches](#atomic-batches) · [Persistence contract](#persistence-contract) · [Inside the engine](#inside-the-engine)
+[Try it](#try-it) · [Inspect before recovery](#inspect-before-recovery) · [Atomic batches](#atomic-batches) · [Persistence contract](#persistence-contract) · [Inside the engine](#inside-the-engine)
 
 ## Three changes, one durable transition
 
@@ -50,6 +50,7 @@ cargo build --release --locked
 mkdir demo-store
 ./target/release/durablestore demo-store init
 ./target/release/durablestore demo-store put 68656c6c6f 776f726c64
+./target/release/durablestore demo-store peek 68656c6c6f
 ./target/release/durablestore demo-store get 68656c6c6f
 # {"found":true,"value_hex":"776f726c64"} means hello -> world
 ./target/release/durablestore demo-store inspect
@@ -58,12 +59,12 @@ mkdir demo-store
 ```
 
 The sequence creates a store, writes `hello → world`, reads it back and compacts
-the log. The `get` value is hexadecimal for `world`. Both `inspect` and `health`
-scan without repairing the log; a normal open can repair an incomplete tail.
+the log. The `get` value is hexadecimal for `world`. `peek`, `inspect` and `health`
+leave the log intact. A normal open can repair an incomplete tail.
 Use `durablestore --help` for JSON usage and `--version` for the source version.
 
 This checkout identifies itself as `0.2.1-dev.0`. The [v0.2.0 release](https://github.com/nazeeh111/DurableStore/releases/tag/v0.2.0)
-is historical and does not contain the new `health` operation.
+is historical and lacks `health` and `peek`. Build this checkout for both commands.
 
 Keys and values use hexadecimal in the CLI, allowing arbitrary bytes. `""` represents empty bytes. `list` returns keys in byte-sorted order. `delete <key-hex>` appends a tombstone, including for absent keys. `get` exits with code **3** for a missing key; operational/input errors exit **2** with a JSON error on stderr. Successful commands emit JSON on stdout and exit **0**. Only `init` creates a database; the directory must already exist. The library supports values larger than common shell argument limits.
 
@@ -85,6 +86,63 @@ fn save_result(directory: &std::path::Path) -> durablestore::Result<()> {
     assert_eq!(store.get(b"experiment"), Some(b"complete".as_slice()));
     store.delete(b"experiment")?;
     store.compact()?;
+    Ok(())
+}
+```
+
+## Inspect before recovery
+
+After an interrupted write, check the key before calling `get`, `list`, `scan`
+or any command that opens the log for writing. All commands need the exclusive
+store lock. Only the following three leave an incomplete record in place.
+
+| What do you need? | Command | Memory grows with |
+| --- | --- | --- |
+| One key and its last change | `peek <key-hex>` | A record and the matching value |
+| Live key count and bytes | `inspect` | The full live index |
+| First structural error and validated byte count | `health` | A record |
+
+Try a three-byte interruption on **disposable data only**. This example
+constructs the unfinished header after the CLI process closes.
+
+```sh
+(
+set -eu
+bin=./target/release/durablestore
+scratch=$(mktemp -d)
+"$bin" "$scratch" init
+"$bin" "$scratch" put 6b 76616c7565
+printf 'DSR' >> "$scratch/data.wal"
+"$bin" "$scratch" peek 6b
+# {"found":true,"value_hex":"76616c7565","last_record":1,"records":1,"tail_bytes":3}
+wc -c < "$scratch/data.wal"  # 57
+"$bin" "$scratch" get 6b
+wc -c < "$scratch/data.wal"  # 54 after normal recovery
+)
+```
+
+`peek` validates the entire available log and reports the last value in its
+complete records. It counts an atomic batch once, even when that batch writes
+the key several times. A complete record can survive a crash before the writer
+receives acknowledgement. An incomplete final record contributes only to
+`tail_bytes`. Preserve an offline copy before opening a damaged store.
+
+- **Exit 0** means the key is present. An empty value has `"value_hex":""`.
+- **Exit 3** means missing. A numbered `last_record` indicates a deletion.
+  `null` means no change to this key remains in the current log.
+- **Exit 2** means the lookup failed. Any corrupt complete record, even one
+  after the requested key, prevents a value from being returned. Use `health`
+  to locate damaged bytes.
+
+Record numbers start at one and reset on compaction. Compaction also removes
+tombstones. Avoid using record numbers as version tokens. Each lookup takes
+time proportional to log size. For repeated reads after recovery, use one
+open `Store` and its in-memory index.
+
+```rust
+fn check(directory: &std::path::Path) -> durablestore::Result<()> {
+    let report = durablestore::peek(directory, b"k")?;
+    println!("Last record {:?}, incomplete bytes {}", report.last_record, report.tail_bytes);
     Ok(())
 }
 ```
@@ -241,6 +299,18 @@ cargo run --release --locked --example benchmark -- ./bench-store 1000 > benchma
 The destination must not already exist. The benchmark writes each 256-byte value twice with a sync per operation, reads warm in-memory keys, deletes a quarter of keys, compacts, and verifies every remaining key after reopening. JSON includes p50/p95/p99 latency, operation counts, compiler/OS/CPU details, log sizes, and compaction/reopen time. The directory is retained for inspection. Read timings measure the memory index, not disk lookup. Short microbenchmarks are sensitive to timer overhead, cache state, filesystem, and competing work; no cross-engine performance claim is made.
 
 [Measured v0.1.0 single-operation baseline](docs/benchmark.json) and [verification record](docs/verification.md). The retained benchmark predates atomic batches; it is not a v0.2.0 batch measurement.
+
+### Replay cost
+
+```sh
+python3 scripts/replay_probe.py target/release/durablestore
+```
+
+Compare `peek`, `get` and `health` on two synthetic v1 journals. The probe
+writes records independently with Python's CRC-32, checks the output of
+each fresh process and verifies the log digest at the end. Pass
+`--baseline /path/to/older/durablestore` to include an earlier build
+supporting `get` and `health`. [Measurement details](docs/verification.md#journal-replay).
 
 ## Supported scope
 

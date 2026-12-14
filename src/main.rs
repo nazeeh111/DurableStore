@@ -3,7 +3,7 @@ use durablestore::{
     Store,
 };
 use std::{fmt::Write, io::Read, path::Path};
-const USAGE: &str = "durablestore <existing-directory> init | put <key-hex> <value-hex> | get <key-hex> | delete <key-hex> | batch <file|-> [if <key-hex> <value-hex|absent>] | list | scan <prefix-hex> <limit:1..1000> [after-key-hex] | inspect | health | compact";
+const USAGE: &str = "durablestore <existing-directory> init | put <key-hex> <value-hex> | get <key-hex> | peek <key-hex> | delete <key-hex> | batch <file|-> [if <key-hex> <value-hex|absent>] | list | scan <prefix-hex> <limit:1..1000> [after-key-hex] | inspect | health | compact";
 // Bound hex data per scan response in addition to the row limit.
 const SCAN_HEX_BYTES: usize = 64 * 1024 * 1024;
 fn quote(s: &str) -> String {
@@ -136,11 +136,22 @@ fn stats(s: &Stats) -> String {
         s.live_keys, s.live_bytes, s.records, s.log_bytes, s.tail_bytes
     )
 }
+// Keep the same byte and missing-key conventions for get and peek.
+fn lookup(value: Option<&[u8]>, metadata: &str) -> (String, i32) {
+    match value {
+        Some(v) => (
+            format!(r#"{{"found":true,"value_hex":"{}"{metadata}}}"#, hex(v)),
+            0,
+        ),
+        None => (format!(r#"{{"found":false{metadata}}}"#), 3),
+    }
+}
+
 fn run(args: &[String]) -> Result<(String, i32), String> {
     if args == ["--help"] || args == ["-h"] {
         return Ok((
             format!(
-                "{{\"usage\":{},\"bytes\":\"Keys and values are hex; use empty strings for empty bytes. Hex arguments also accept @FILE or @- for bounded file or stdin input, with at most one stdin argument.\",\"health\":\"Read-only log scan: exit 0 good, 3 incomplete or corrupt, 2 error.\",\"inspect\":\"Read-only live-state scan; ordinary opens can repair an incomplete tail.\"}}",
+                "{{\"usage\":{},\"bytes\":\"Keys and values are hex; use empty strings for empty bytes. Hex arguments also accept @FILE or @- for bounded file or stdin input, with at most one stdin argument.\",\"peek\":\"Read one key without repair. See tail_bytes and last_record. Exit 0 present, 3 missing, 2 error.\",\"health\":\"Read-only log scan: exit 0 good, 3 incomplete or corrupt, 2 error.\",\"inspect\":\"Read-only live-state scan; ordinary opens can repair an incomplete tail.\"}}",
                 quote(USAGE)
             ),
             0,
@@ -186,7 +197,7 @@ fn run(args: &[String]) -> Result<(String, i32), String> {
         "put" => 4,
         "scan" => args.len(),
         "batch" if args.len() == 6 && args[3] == "if" => 6,
-        "get" | "delete" | "batch" => 3,
+        "get" | "peek" | "delete" | "batch" => 3,
         "init" | "list" | "inspect" | "health" | "compact" => 2,
         _ => return Err(USAGE.into()),
     };
@@ -213,7 +224,7 @@ fn run(args: &[String]) -> Result<(String, i32), String> {
     } else {
         None
     };
-    let key = if matches!(args[1].as_str(), "put" | "get" | "delete") {
+    let key = if matches!(args[1].as_str(), "put" | "get" | "peek" | "delete") {
         decode_argument(&args[2], MAX_KEY)?
     } else {
         vec![]
@@ -224,6 +235,15 @@ fn run(args: &[String]) -> Result<(String, i32), String> {
         vec![]
     };
     let dir = Path::new(&args[0]);
+    if args[1] == "peek" {
+        let result = durablestore::peek(dir, &key).map_err(|e| e.to_string())?;
+        let last = result.last_record.map_or("null".into(), |n| n.to_string());
+        let metadata = format!(
+            r#","last_record":{last},"records":{},"tail_bytes":{}"#,
+            result.records, result.tail_bytes,
+        );
+        return Ok(lookup(result.value.as_deref(), &metadata));
+    }
     if args[1] == "health" {
         let report = durablestore::log_health(dir).map_err(|e| e.to_string())?;
         let status = match report.status {
@@ -329,13 +349,7 @@ fn run(args: &[String]) -> Result<(String, i32), String> {
                 0,
             ))
         }
-        "get" => match store.get(&key) {
-            Some(v) => Ok((
-                format!("{{\"found\":true,\"value_hex\":\"{}\"}}", hex(v)),
-                0,
-            )),
-            None => Ok(("{\"found\":false}".into(), 3)),
-        },
+        "get" => Ok(lookup(store.get(&key), "")),
         "list" => {
             let list = store
                 .entries()

@@ -1,4 +1,4 @@
-use durablestore::{MAX_BATCH_OPERATIONS, MAX_KEY, MAX_VALUE, Operation, Store};
+use durablestore::{MAX_BATCH_OPERATIONS, MAX_KEY, MAX_VALUE, Operation, Store, peek};
 use std::{
     fs,
     sync::atomic::{AtomicU64, Ordering},
@@ -55,11 +55,35 @@ fn batch_applies_mixed_operations_in_order_after_reopen() {
     .unwrap();
     assert_eq!(s.stats().records, before + 1);
     drop(s);
+    let last = peek(&d.0, b"same").unwrap();
+    assert_eq!(last.value.as_deref(), Some(b"last".as_slice()));
+    assert_eq!(last.last_record, Some(before + 1));
+    let deleted = peek(&d.0, b"keep").unwrap();
+    assert_eq!(deleted.value, None);
+    assert_eq!(deleted.last_record, last.last_record);
     let s = Store::open(&d.0).unwrap();
     assert_eq!(s.get(b"keep"), None);
     assert_eq!(s.get(b""), Some(b"".as_slice()));
     assert_eq!(s.get(b"same"), Some(b"last".as_slice()));
     assert_eq!(s.get(b"missing"), None);
+}
+
+#[test]
+fn peek_reports_log_local_positions_after_compaction() {
+    let d = Dir::new();
+    let mut s = Store::open(&d.0).unwrap();
+    s.put(b"z", b"1").unwrap();
+    s.delete(b"lost").unwrap();
+    s.put(b"a", b"2").unwrap();
+    s.compact().unwrap();
+    drop(s);
+    assert_eq!(peek(&d.0, b"a").unwrap().last_record, Some(1));
+    assert_eq!(peek(&d.0, b"z").unwrap().last_record, Some(2));
+    assert_eq!(peek(&d.0, b"lost").unwrap().last_record, None);
+    assert!(matches!(
+        peek(&d.0, &vec![0; MAX_KEY + 1]),
+        Err(durablestore::Error::InvalidInput(_))
+    ));
 }
 
 #[test]
@@ -79,6 +103,17 @@ fn incomplete_batch_never_replays_a_prefix() {
     for cut in prefix..bytes.len() {
         let d = Dir::new();
         fs::write(d.0.join("data.wal"), &bytes[..cut]).unwrap();
+        fs::File::create(d.0.join("LOCK")).unwrap();
+        let prior = peek(&d.0, b"safe").unwrap();
+        assert_eq!(
+            prior.value.as_deref(),
+            Some(b"before".as_slice()),
+            "cut {cut}"
+        );
+        assert_eq!(prior.records, 1);
+        assert_eq!(prior.tail_bytes, (cut - prefix) as u64);
+        assert_eq!(peek(&d.0, b"new").unwrap().last_record, None);
+        assert_eq!(fs::read(d.0.join("data.wal")).unwrap(), bytes[..cut]);
         let s = Store::open(&d.0).unwrap();
         assert_eq!(s.get(b"safe"), Some(b"before".as_slice()), "cut {cut}");
         assert_eq!(s.get(b"new"), None, "cut {cut}");
@@ -190,6 +225,11 @@ fn complete_malformed_batch_fails_closed_without_repair() {
         }
         repair_record_checksums(record);
         fs::write(d.0.join("data.wal"), &damaged).unwrap();
+        fs::File::create(d.0.join("LOCK")).unwrap();
+        assert!(matches!(
+            peek(&d.0, b"safe"),
+            Err(durablestore::Error::Corruption { .. })
+        ));
         assert!(matches!(
             Store::open(&d.0),
             Err(durablestore::Error::Corruption { .. })
