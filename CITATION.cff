@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata from this file."
+title: "DurableStore"
+type: software
+authors:
+  - family-names: "Abdul-Hadi"
+    given-names: "Nazeeh"
+    orcid: "https://orcid.org/0009-0002-8713-2577"
+repository-code: "https://github.com/nazeeh111/DurableStore"
+version: "0.2.0"
+date-released: "2026-09-27"
+license: MIT
+abstract: "DurableStore is a Rust store for byte keys and values with atomic batches, checksummed recovery and a single writer."
+keywords:
+  - "storage engine"
+  - "Rust"
+  - "crash recovery"
+  - "checksums"
